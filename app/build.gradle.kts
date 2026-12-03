@@ -42,6 +42,8 @@ android {
 
     buildTypes {
         getByName("debug") {
+            // APK z CI to build "debug"; bez flagi debuggable ART kompiluje pętle DSP/inferencji szybciej.
+            isDebuggable = false
             if (useCiSigning) {
                 signingConfig = signingConfigs.getByName("ci")
             }

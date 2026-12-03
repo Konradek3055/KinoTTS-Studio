@@ -581,45 +581,61 @@ class XttsSynthesizer(
 
     private fun sample(source: FloatArray, history: List<Int>, settings: XttsSamplingSettings): Int {
         val cfg = settings.validated()
-        val scores = source.copyOf(config.audioTokens)
+        val size = config.audioTokens
+        val scores = source.copyOf(size)
         val penalty = cfg.repetitionPenalty
         if (penalty > 1f) {
-            for (id in history.toHashSet()) {
-                if (id in scores.indices) {
-                    scores[id] = if (scores[id] < 0f) scores[id] * penalty else scores[id] / penalty
-                }
+            // Znacznik zamiast toHashSet(): bez boxowania Int w każdym kroku dekodowania.
+            val seen = BooleanArray(size)
+            for (id in history) if (id in 0 until size) seen[id] = true
+            for (id in 0 until size) if (seen[id]) {
+                scores[id] = if (scores[id] < 0f) scores[id] * penalty else scores[id] / penalty
             }
         }
-        for (i in scores.indices) scores[i] /= cfg.temperature
+        for (i in 0 until size) scores[i] /= cfg.temperature
 
-        val sorted = scores.indices.sortedByDescending { scores[it] }
-        val candidates = sorted.take(cfg.topK.coerceIn(1, sorted.size))
-        val maxLogit = candidates.firstOrNull()?.let { scores[it] } ?: return config.stopAudio
-        val probs = DoubleArray(scores.size)
+        // Top-K bez sortowania wszystkich tokenów: tablica posortowana malejąco, wstawianie tylko lepszych od ostatniego.
+        val k = cfg.topK.coerceIn(1, size)
+        val top = IntArray(k)
+        var count = 0
+        for (id in 0 until size) {
+            val value = scores[id]
+            if (count == k && value <= scores[top[k - 1]]) continue
+            var pos = if (count < k) count else k - 1
+            while (pos > 0 && scores[top[pos - 1]] < value) {
+                top[pos] = top[pos - 1]
+                pos--
+            }
+            top[pos] = id
+            if (count < k) count++
+        }
+        val maxLogit = scores[top[0]]
+        val probs = DoubleArray(count)
         var sum = 0.0
-        for (id in candidates) {
-            val probability = exp((scores[id] - maxLogit).toDouble())
-            probs[id] = probability
+        for (i in 0 until count) {
+            val probability = exp((scores[top[i]] - maxLogit).toDouble())
+            probs[i] = probability
             sum += probability
         }
-        if (sum <= 0.0 || !sum.isFinite()) return candidates.first()
-        for (id in candidates) probs[id] /= sum
+        if (sum <= 0.0 || !sum.isFinite()) return top[0]
+        for (i in 0 until count) probs[i] /= sum
 
-        val keep = ArrayList<Int>()
+        var keep = 0
         var cumulative = 0.0
-        for (id in candidates) {
-            keep.add(id)
-            cumulative += probs[id]
+        for (i in 0 until count) {
+            keep = i + 1
+            cumulative += probs[i]
             if (cumulative >= cfg.topP) break
         }
-        val keptSum = keep.sumOf { probs[it] }
-        if (keptSum <= 0.0 || !keptSum.isFinite()) return candidates.first()
+        var keptSum = 0.0
+        for (i in 0 until keep) keptSum += probs[i]
+        if (keptSum <= 0.0 || !keptSum.isFinite()) return top[0]
         var draw = random.nextDouble() * keptSum
-        for (id in keep) {
-            draw -= probs[id]
-            if (draw <= 0.0) return id
+        for (i in 0 until keep) {
+            draw -= probs[i]
+            if (draw <= 0.0) return top[i]
         }
-        return keep.last()
+        return top[keep - 1]
     }
 
     private fun runVocoder(latents: FloatArray, speaker: FloatArray): FloatArray {
