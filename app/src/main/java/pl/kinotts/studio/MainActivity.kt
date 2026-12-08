@@ -1,6 +1,8 @@
 package pl.kinotts.studio
 
+import android.Manifest
 import android.app.ActivityManager
+import android.content.pm.PackageManager
 import android.os.Debug
 import android.content.Intent
 import android.media.MediaPlayer
@@ -11,7 +13,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,21 +25,30 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import pl.kinotts.studio.analysis.AudioAnalysisResult
 import pl.kinotts.studio.analysis.AudioAnalyzer
+import pl.kinotts.studio.analysis.SampleQuality
+import pl.kinotts.studio.recording.VoiceRecorder
+import pl.kinotts.studio.recording.WavPeaks
+import pl.kinotts.studio.ui.*
 import pl.kinotts.studio.engine.SupertonicEngine
 import pl.kinotts.studio.engine.XtTsOnnxRuntime
 import pl.kinotts.studio.models.ModelManager
@@ -147,6 +160,13 @@ private fun KinoTtsApp() {
     var ortStatus by remember { mutableStateOf("Sprawdzanie ONNX Runtime…") }
     var output by remember { mutableStateOf<File?>(null) }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    val recorder = remember { VoiceRecorder(File(context.cacheDir, "voice-recordings")) }
+    var recording by remember { mutableStateOf(false) }
+    val recordLevels = remember { mutableStateListOf<Float>() }
+    var recordSeconds by remember { mutableIntStateOf(0) }
+    var outputLevels by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var playFraction by remember { mutableFloatStateOf(0f) }
 
     fun tr(polish: String, english: String): String = if (appLanguage == "pl") polish else english
 
@@ -191,6 +211,25 @@ private fun KinoTtsApp() {
         xttsPreferences.edit().putBoolean("auto_sync_language", false).putString("supertonic_language", next).apply()
     }
 
+    fun analyzeSelected() {
+        val uri = selectedAudio ?: return
+        if (busy) return
+        scope.launch {
+            busy = true; progress = 0f; status = "Dekoduję próbkę audio…"
+            try {
+                analysis = withContext(Dispatchers.IO) {
+                    analyzer.analyze(uri) { value -> if (ProgressLimiter.allow("analysis", 90L) || value <= 0f || value >= 1f) {
+                        scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
+                    } }
+                }
+                status = "Próbka gotowa. Zapisz ją jako profil głosu."
+            } catch (e: Exception) {
+                analysis = null
+                status = "Błąd analizy: ${e.message ?: e::class.java.simpleName}"
+            } finally { busy = false }
+        }
+    }
+
     val pickAudio = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -211,6 +250,7 @@ private fun KinoTtsApp() {
                 uri.lastPathSegment ?: "Wybrany plik audio/wideo"
             }
             status = "Plik wybrany. Możesz wykonać lokalną analizę audio."
+            analyzeSelected()
         }
     }
 
@@ -228,6 +268,122 @@ private fun KinoTtsApp() {
                 } catch (e: Exception) {
                     status = "Błąd zapisu: ${e.message ?: e::class.java.simpleName}"
                 }
+            }
+        }
+    }
+
+    fun stopRecording() {
+        if (!recording) return
+        recording = false
+        scope.launch {
+            val file = withContext(Dispatchers.IO) { recorder.stop() }
+            if (file != null && file.length() > 44L + VoiceRecorder.SAMPLE_RATE) {
+                selectedAudio = Uri.fromFile(file)
+                selectedAudioName = tr("Nagranie z mikrofonu · $recordSeconds s", "Microphone recording · $recordSeconds s")
+                analysis = null
+                consentConfirmed = false
+                analyzeSelected()
+            } else {
+                status = "Nagranie jest za krótkie."
+            }
+        }
+    }
+
+    fun startRecording() {
+        if (recording || busy) return
+        try {
+            recordLevels.clear()
+            recordSeconds = 0
+            recorder.start(
+                onLevel = { level ->
+                    scope.launch(Dispatchers.Main) {
+                        recordLevels.add(level)
+                        if (recordLevels.size > 48) recordLevels.removeAt(0)
+                    }
+                },
+                onError = { e ->
+                    scope.launch(Dispatchers.Main) {
+                        recording = false
+                        status = "Błąd nagrywania: ${e.message ?: e::class.java.simpleName}"
+                    }
+                }
+            )
+            recording = true
+            status = "Nagrywam… mów spokojnie i wyraźnie."
+        } catch (e: Exception) {
+            status = "Błąd nagrywania: ${e.message ?: e::class.java.simpleName}"
+        }
+    }
+
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startRecording() else status = "Bez zgody na mikrofon możesz tylko importować pliki audio."
+    }
+
+    LaunchedEffect(recording) {
+        while (recording) {
+            delay(1000)
+            recordSeconds += 1
+            if (recordSeconds >= 60) stopRecording()
+        }
+    }
+
+    fun togglePlayback(file: File) {
+        val current = player
+        if (current != null && isPlaying) {
+            current.pause(); isPlaying = false; return
+        }
+        if (current != null && playFraction > 0.001f && playFraction < 0.999f) {
+            current.start(); isPlaying = true; return
+        }
+        current?.release()
+        try {
+            player = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                prepare()
+                setOnCompletionListener { isPlaying = false; playFraction = 1f }
+                start()
+            }
+            playFraction = 0f
+            isPlaying = true
+        } catch (e: Exception) {
+            player = null
+            status = "Nie można odtworzyć: ${e.message ?: e::class.java.simpleName}"
+        }
+    }
+
+    LaunchedEffect(isPlaying) {
+        while (isPlaying) {
+            val p = player
+            if (p != null) runCatching { if (p.duration > 0) playFraction = p.currentPosition.toFloat() / p.duration }
+            delay(50)
+        }
+    }
+
+    LaunchedEffect(output) {
+        val file = output
+        player?.release()
+        player = null
+        isPlaying = false
+        playFraction = 0f
+        outputLevels = if (file == null) emptyList() else withContext(Dispatchers.IO) { WavPeaks.read(file, 56) }
+    }
+
+    fun switchEngine(name: String) {
+        if (busy || engine == name) return
+        scope.launch {
+            busy = true
+            status = "Przełączam silnik na $name…"
+            try {
+                withContext(Dispatchers.IO) {
+                    if (name == "XTTS-v2") supertonic.close()
+                    else xttsRuntime.unload()
+                }
+                engine = name
+                status = "Przełączono silnik: $name"
+            } catch (e: Exception) {
+                status = "Nie udało się przełączyć silnika: ${e.message ?: e::class.java.simpleName}"
+            } finally {
+                busy = false
             }
         }
     }
@@ -266,6 +422,7 @@ private fun KinoTtsApp() {
 
     DisposableEffect(Unit) {
         onDispose {
+            recorder.requestStop()
             player?.release()
             KeepAlive.runWhenIdle {
                 supertonic.close()
@@ -274,7 +431,7 @@ private fun KinoTtsApp() {
         }
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
+    MaterialTheme(colorScheme = KinoColorScheme) {
         pendingModelDelete?.let { targetModel ->
             AlertDialog(
                 onDismissRequest = { pendingModelDelete = null },
@@ -330,15 +487,16 @@ private fun KinoTtsApp() {
             topBar = {
                 TopAppBar(
                     title = {
-                        Column {
-                            Text("KinoTTS Studio", fontWeight = FontWeight.Bold)
-                            Text(
-                                "Lokalne modele • przetwarzanie na urządzeniu",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                        KinoHeader(
+                            when (screen) {
+                                Screen.Studio -> if (engine == "XTTS-v2") tr("Klonowanie głosu · offline", "Voice cloning · offline") else tr("Szybki TTS · offline", "Fast TTS · offline")
+                                Screen.Voices -> tr("Twoje głosy", "Your voices")
+                                Screen.Models -> tr("Modele na telefonie", "On-device models")
+                                Screen.Settings -> tr("Ustawienia", "Settings")
+                            }
+                        )
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = KinoColors.Background)
                 )
             },
             bottomBar = {
@@ -413,153 +571,186 @@ private fun KinoTtsApp() {
             ) {
                 when (screen) {
                     Screen.Studio -> {
-                        Text(tr("Generator mowy", "Speech generator"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Card {
-                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text(tr("Silnik", "Engine"), style = MaterialTheme.typography.titleMedium)
-                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                                    listOf("XTTS-v2", "Supertonic 3").forEachIndexed { index, name ->
-                                        SegmentedButton(
-                                            selected = engine == name,
-                                            onClick = {
-                                                if (!busy && engine != name) {
-                                                    scope.launch {
-                                                        busy = true
-                                                        status = "Przełączam silnik na $name…"
-                                                        try {
-                                                            withContext(Dispatchers.IO) {
-                                                                if (name == "XTTS-v2") supertonic.close()
-                                                                else xttsRuntime.unload()
-                                                            }
-                                                            engine = name
-                                                            status = "Przełączono silnik: $name"
-                                                        } catch (e: Exception) {
-                                                            status = "Nie udało się przełączyć silnika: ${e.message ?: e::class.java.simpleName}"
-                                                        } finally {
-                                                            busy = false
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            shape = SegmentedButtonDefaults.itemShape(index, 2)
-                                        ) { Text(name) }
+                        EnginePills(
+                            options = listOf("XTTS-v2", "Supertonic 3"),
+                            selected = engine,
+                            enabled = !busy && !recording
+                        ) { name -> switchEngine(name) }
+
+                        if (engine == "XTTS-v2") {
+                            // ---- 1. Voice sample: record or import ----
+                            KinoCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    SectionLabel(
+                                        if (recording) tr("NAGRYWANIE", "RECORDING") else tr("PRÓBKA GŁOSU", "VOICE SAMPLE"),
+                                        if (recording) KinoColors.Record else KinoColors.Teal,
+                                        Modifier.weight(1f)
+                                    )
+                                    Text(formatClock(recordSeconds), fontFamily = FontFamily.Monospace, color = KinoColors.Text)
+                                }
+                                WaveformBars(
+                                    levels = recordLevels.toList(),
+                                    modifier = Modifier.fillMaxWidth().height(96.dp),
+                                    slots = 48
+                                )
+                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    RecordButton(recording = recording, enabled = recording || !busy) {
+                                        if (recording) {
+                                            stopRecording()
+                                        } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                            startRecording()
+                                        } else {
+                                            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
                                     }
                                 }
-
-                                if (engine == "XTTS-v2") {
-                                    Text(
-                                        "XTTS-v2 działa lokalnie przez ONNX Runtime. Dodaj własną próbkę albo nagranie użyte za zgodą właściciela, zapisz profil i generuj mowę offline.",
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    OutlinedButton(
-                                        onClick = { pickAudio.launch(arrayOf("audio/*", "video/mp4")) },
-                                        modifier = Modifier.fillMaxWidth(), enabled = !busy
-                                    ) {
-                                        Icon(Icons.Default.AudioFile, contentDescription = null)
-                                        Spacer(Modifier.width(8.dp)); Text(tr("Wybierz MP3 / MP4 / WAV", "Choose MP3 / MP4 / WAV"))
+                                Text(
+                                    if (recording) tr("Dotknij, aby zakończyć nagranie", "Tap to stop recording")
+                                    else tr("Nagraj 10–30 s czystego głosu, z bliska i bez muzyki w tle", "Record 10–30 s of clean speech, close to the mic, no music"),
+                                    color = KinoColors.Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedButton(
+                                    onClick = { pickAudio.launch(arrayOf("audio/*", "video/mp4")) },
+                                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                                    enabled = !busy && !recording,
+                                    border = BorderStroke(1.5.dp, KinoColors.Teal),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = KinoColors.Teal)
+                                ) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(tr("Importuj plik audio (MP3 / MP4 / WAV)", "Import audio file (MP3 / MP4 / WAV)"), fontWeight = FontWeight.Bold)
+                                }
+                                if (selectedAudio != null) {
+                                    Text(selectedAudioName, style = MaterialTheme.typography.bodySmall, color = KinoColors.Muted,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (analysis == null && !busy) {
+                                        TextButton(onClick = { analyzeSelected() }) { Text(tr("Analizuj ponownie", "Analyze again")) }
                                     }
-                                    Text(selectedAudioName, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+
+                            // ---- 2. Quality check + save as voice ----
+                            analysis?.let { result ->
+                                val report = remember(result) { SampleQuality.evaluate(result) }
+                                KinoCard {
+                                    SectionLabel(tr("ANALIZA JAKOŚCI", "QUALITY CHECK"))
+                                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        ScoreRing(report.score, tr("jakość próbki", "sample quality"), Modifier.size(170.dp))
+                                    }
+                                    report.metrics.forEach { metric ->
+                                        MetricRow(tr(metric.labelPl, metric.labelEn), metric.value, metric.detail, metric.good)
+                                    }
+                                    Text(
+                                        "${formatSeconds(result.durationSeconds)} • ${result.sampleRate} Hz • ${result.sourceChannels} ${tr("kan.", "ch.")}",
+                                        style = MaterialTheme.typography.bodySmall, color = KinoColors.Muted
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    var appendGroupExpanded by remember { mutableStateOf(false) }
+                                    val appendGroup = voiceGroups.firstOrNull { it.first().groupId == appendToProfileId }
+                                    ExposedDropdownMenuBox(expanded = appendGroupExpanded,
+                                        onExpandedChange = { appendGroupExpanded = it }) {
+                                        OutlinedTextField(
+                                            value = appendGroup?.first()?.name ?: tr("Utwórz nowy głos", "Create a new voice"),
+                                            onValueChange = {}, readOnly = true,
+                                            modifier = Modifier.menuAnchor().fillMaxWidth(),
+                                            label = { Text(tr("Przypisz próbkę do głosu", "Assign sample to a voice")) }
+                                        )
+                                        ExposedDropdownMenu(expanded = appendGroupExpanded,
+                                            onDismissRequest = { appendGroupExpanded = false }) {
+                                            DropdownMenuItem(text = { Text(tr("+ Utwórz nowy głos", "+ Create a new voice")) }, onClick = {
+                                                appendToProfileId = ""; appendGroupExpanded = false
+                                            })
+                                            voiceGroups.forEach { group ->
+                                                DropdownMenuItem(
+                                                    text = { Text(tr("${group.first().name} (${group.size} próbek)", "${group.first().name} (${group.size} samples)")) },
+                                                    onClick = {
+                                                        appendToProfileId = group.first().groupId
+                                                        profileName = group.first().name
+                                                        appendGroupExpanded = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = profileName, onValueChange = { profileName = it },
+                                        label = { Text(tr("Nazwa nowego głosu", "New voice name")) }, modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true, enabled = appendGroup == null
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(checked = consentConfirmed, onCheckedChange = { consentConfirmed = it })
+                                        Text(tr("To mój głos albo mam wyraźną zgodę właściciela nagrania.", "This is my voice, or I have the recording owner’s explicit permission."), style = MaterialTheme.typography.bodySmall)
+                                    }
                                     Button(
                                         onClick = {
-                                            val uri = selectedAudio
-                                            if (uri != null) scope.launch {
-                                                busy = true; progress = 0f; status = "Dekoduję próbkę audio…"
+                                            scope.launch {
+                                                busy = true
                                                 try {
-                                                    analysis = withContext(Dispatchers.IO) {
-                                                        analyzer.analyze(uri) { value -> if (ProgressLimiter.allow("analysis", 90L) || value <= 0f || value >= 1f) {
-                                                            scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
-                                                        } }
+                                                    val targetGroup = appendToProfileId.takeIf { id ->
+                                                        voiceGroups.any { it.first().groupId == id }
                                                     }
-                                                    status = "Próbka gotowa. Zapisz ją jako profil głosu."
+                                                    val saved = withContext(Dispatchers.IO) {
+                                                        profileStore.save(profileName, result, xttsLanguage, consentConfirmed, targetGroup)
+                                                    }
+                                                    profiles = withContext(Dispatchers.IO) { profileStore.list() }
+                                                    xttsChosenProfileId = saved.groupId
+                                                    consentConfirmed = false
+                                                    status = if (targetGroup == null)
+                                                        "Utworzono głos ${saved.name} i dodano pierwszą próbkę."
+                                                    else
+                                                        "Dodano próbkę do głosu ${saved.name}. Łącznie: ${profiles.count { it.groupId == saved.groupId }}."
                                                 } catch (e: Exception) {
-                                                    analysis = null
-                                                    status = "Błąd analizy: ${e.message ?: e::class.java.simpleName}"
+                                                    status = "Błąd zapisu profilu: ${e.message ?: e::class.java.simpleName}"
                                                 } finally { busy = false }
                                             }
-                                        }, enabled = selectedAudio != null && !busy, modifier = Modifier.fillMaxWidth()
-                                    ) { Text(if (busy) "Analizuję…" else "Analizuj próbkę") }
-                                    analysis?.let { result ->
-                                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                                            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                Text(tr("Parametry próbki", "Sample settings"), style = MaterialTheme.typography.titleMedium)
-                                                Text(tr("Czas: ${formatSeconds(result.durationSeconds)} • ${result.sampleRate} Hz • ${result.sourceChannels} kan.", "Duration: ${formatSeconds(result.durationSeconds)} • ${result.sampleRate} Hz • ${result.sourceChannels} channels"))
-                                                Text(tr("RMS: ${formatNumber(result.rmsDbfs)} dBFS • clipping: ${formatNumber(result.clippingPercent)}% • cisza: ${formatNumber(result.silencePercent)}%", "RMS: ${formatNumber(result.rmsDbfs)} dBFS • clipping: ${formatNumber(result.clippingPercent)}% • silence: ${formatNumber(result.silencePercent)}%"))
-                                            }
-                                        }
-                                        var appendGroupExpanded by remember { mutableStateOf(false) }
-                                        val appendGroup = voiceGroups.firstOrNull { it.first().groupId == appendToProfileId }
-                                        ExposedDropdownMenuBox(expanded = appendGroupExpanded,
-                                            onExpandedChange = { appendGroupExpanded = it }) {
-                                            OutlinedTextField(
-                                                value = appendGroup?.first()?.name ?: "Utwórz nowy głos",
-                                                onValueChange = {}, readOnly = true,
-                                                modifier = Modifier.menuAnchor().fillMaxWidth(),
-                                                label = { Text(tr("Przypisz próbkę do głosu", "Assign sample to a voice")) }
-                                            )
-                                            ExposedDropdownMenu(expanded = appendGroupExpanded,
-                                                onDismissRequest = { appendGroupExpanded = false }) {
-                                                DropdownMenuItem(text = { Text(tr("+ Utwórz nowy głos", "+ Create a new voice")) }, onClick = {
-                                                    appendToProfileId = ""; appendGroupExpanded = false
-                                                })
-                                                voiceGroups.forEach { group ->
-                                                    DropdownMenuItem(
-                                                        text = { Text(tr("${group.first().name} (${group.size} próbek)", "${group.first().name} (${group.size} samples)")) },
-                                                        onClick = {
-                                                            appendToProfileId = group.first().groupId
-                                                            profileName = group.first().name
-                                                            appendGroupExpanded = false
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        OutlinedTextField(
-                                            value = profileName, onValueChange = { profileName = it },
-                                            label = { Text(tr("Nazwa nowego głosu", "New voice name")) }, modifier = Modifier.fillMaxWidth(),
-                                            singleLine = true, enabled = appendGroup == null
-                                        )
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Checkbox(checked = consentConfirmed, onCheckedChange = { consentConfirmed = it })
-                                            Text(tr("To mój głos albo mam wyraźną zgodę właściciela nagrania.", "This is my voice, or I have the recording owner’s explicit permission."), style = MaterialTheme.typography.bodySmall)
-                                        }
-                                        Button(
-                                            onClick = {
-                                                scope.launch {
-                                                    busy = true
-                                                    try {
-                                                        val targetGroup = appendToProfileId.takeIf { id ->
-                                                            voiceGroups.any { it.first().groupId == id }
-                                                        }
-                                                        val saved = withContext(Dispatchers.IO) {
-                                                            profileStore.save(profileName, result, xttsLanguage, consentConfirmed, targetGroup)
-                                                        }
-                                                        profiles = withContext(Dispatchers.IO) { profileStore.list() }
-                                                        xttsChosenProfileId = saved.groupId
-                                                        consentConfirmed = false
-                                                        status = if (targetGroup == null)
-                                                            "Utworzono głos ${saved.name} i dodano pierwszą próbkę."
-                                                        else
-                                                            "Dodano próbkę do głosu ${saved.name}. Łącznie: ${profiles.count { it.groupId == saved.groupId }}."
-                                                    } catch (e: Exception) {
-                                                        status = "Błąd zapisu profilu: ${e.message ?: e::class.java.simpleName}"
-                                                    } finally { busy = false }
-                                                }
-                                            }, enabled = !busy && consentConfirmed && profileName.trim().length in 2..40,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) { Text(tr("Zapisz profil głosu", "Save voice profile")) }
-                                    }
+                                        }, enabled = !busy && consentConfirmed && profileName.trim().length in 2..40,
+                                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                                    ) { Text(tr("Zapisz profil głosu", "Save voice profile"), fontWeight = FontWeight.Bold) }
+                                }
+                            }
 
-                                    Divider(color = MaterialTheme.colorScheme.outlineVariant)
-                                    Text(tr("Tekst do wygenerowania", "Text to synthesize"), style = MaterialTheme.typography.titleMedium)
+                            // ---- 3. Text to speech with the cloned voice ----
+                            KinoCard {
+                                SectionLabel(tr("TEKST NA MOWĘ", "TEXT TO SPEECH"), KinoColors.Violet)
+                                val selectedXttsProfile = voiceGroups.firstOrNull { it.first().groupId == xttsChosenProfileId }?.first()
+                                    ?: voiceGroups.firstOrNull()?.first()
+                                var xttsProfileExpanded by remember { mutableStateOf(false) }
+                                ExposedDropdownMenuBox(expanded = xttsProfileExpanded, onExpandedChange = { xttsProfileExpanded = it }) {
                                     OutlinedTextField(
-                                        value = text, onValueChange = { text = it }, label = { Text(tr("Tekst po polsku lub w innym języku XTTS", "Text in Polish or another XTTS language")) },
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp), minLines = 3
+                                        value = selectedXttsProfile?.let { selected ->
+                                            val count = voiceGroups.firstOrNull { it.first().groupId == selected.groupId }?.size ?: 1
+                                            tr("${selected.name} · $count próbek", "${selected.name} · $count samples")
+                                        } ?: tr("Brak zapisanego głosu", "No saved voice"),
+                                        onValueChange = {}, readOnly = true,
+                                        leadingIcon = { VoiceAvatar(selectedXttsProfile?.name ?: "?", 30) },
+                                        modifier = Modifier.menuAnchor().fillMaxWidth(), label = { Text(tr("Głos", "Voice")) }
                                     )
+                                    ExposedDropdownMenu(expanded = xttsProfileExpanded, onDismissRequest = { xttsProfileExpanded = false }) {
+                                        voiceGroups.forEach { group ->
+                                            DropdownMenuItem(
+                                                text = { Text(tr("${group.first().name} (${group.size} próbek)", "${group.first().name} (${group.size} samples)")) },
+                                                onClick = {
+                                                    xttsChosenProfileId = group.first().groupId
+                                                    xttsProfileExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = text, onValueChange = { text = it },
+                                    label = { Text(tr("Co ma powiedzieć Twój głos?", "What should your voice say?")) },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 130.dp), minLines = 4,
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                     var xttsLanguageExpanded by remember { mutableStateOf(false) }
-                                    ExposedDropdownMenuBox(expanded = xttsLanguageExpanded, onExpandedChange = { xttsLanguageExpanded = it }) {
+                                    ExposedDropdownMenuBox(expanded = xttsLanguageExpanded, onExpandedChange = { xttsLanguageExpanded = it },
+                                        modifier = Modifier.width(120.dp)) {
                                         OutlinedTextField(
-                                            value = xttsLanguage, onValueChange = {}, readOnly = true,
-                                            modifier = Modifier.menuAnchor().fillMaxWidth(), label = { Text(tr("Język XTTS", "XTTS language")) }
+                                            value = xttsLanguage, onValueChange = {}, readOnly = true, singleLine = true,
+                                            modifier = Modifier.menuAnchor().fillMaxWidth(), label = { Text(tr("Język", "Language")) }
                                         )
                                         ExposedDropdownMenu(expanded = xttsLanguageExpanded, onDismissRequest = { xttsLanguageExpanded = false }) {
                                             listOf("pl", "en", "de", "fr", "es", "it", "pt", "cs", "ru", "nl", "tr", "zh", "ja", "hu", "ko", "ar", "hi").forEach { lang ->
@@ -567,96 +758,92 @@ private fun KinoTtsApp() {
                                             }
                                         }
                                     }
-                                    val selectedXttsProfile = voiceGroups.firstOrNull { it.first().groupId == xttsChosenProfileId }?.first()
-                                        ?: voiceGroups.firstOrNull()?.first()
-                                    var xttsProfileExpanded by remember { mutableStateOf(false) }
-                                    ExposedDropdownMenuBox(expanded = xttsProfileExpanded, onExpandedChange = { xttsProfileExpanded = it }) {
-                                        OutlinedTextField(
-                                            value = selectedXttsProfile?.let { selected ->
-                                                val count = voiceGroups.firstOrNull { it.first().groupId == selected.groupId }?.size ?: 1
-                                                "${selected.name} ($count próbek)"
-                                            } ?: "Brak zapisanego profilu",
-                                            onValueChange = {}, readOnly = true,
-                                            modifier = Modifier.menuAnchor().fillMaxWidth(), label = { Text(tr("Głos do sklonowania", "Voice to clone")) }
-                                        )
-                                        ExposedDropdownMenu(expanded = xttsProfileExpanded, onDismissRequest = { xttsProfileExpanded = false }) {
-                                            voiceGroups.forEach { group ->
-                                                DropdownMenuItem(
-                                                    text = { Text(tr("${group.first().name} (${group.size} próbek)", "${group.first().name} (${group.size} samples)")) },
-                                                    onClick = {
-                                                        xttsChosenProfileId = group.first().groupId
-                                                        xttsProfileExpanded = false
-                                                    }
-                                                )
-                                            }
-                                        }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(tr("Tempo ${formatNumber(xttsSpeed)}×", "Speed ${formatNumber(xttsSpeed)}×"), fontSize = 13.sp, color = KinoColors.Muted)
+                                        Slider(value = xttsSpeed, onValueChange = { xttsSpeed = it; xttsPreferences.edit().putFloat("xtts_speed", it).apply() }, valueRange = 0.5f..2.0f)
                                     }
-                                    Text(tr("Tempo: ${formatNumber(xttsSpeed)}×", "Speed: ${formatNumber(xttsSpeed)}×"))
-                                    Slider(value = xttsSpeed, onValueChange = { xttsSpeed = it; xttsPreferences.edit().putFloat("xtts_speed", it).apply() }, valueRange = 0.5f..2.0f)
-                                    if (!xttsInstalled) {
-                                        Text(tr("Najpierw pobierz XTTS-v2 w zakładce Modele.", "Download XTTS-v2 first in the Models tab."), color = MaterialTheme.colorScheme.error)
-                                    }
-                                    if (profiles.isEmpty()) {
-                                        Text(tr("Najpierw zaimportuj próbkę i zapisz profil głosu.", "Import a sample and save a voice profile first."), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Button(
-                                        onClick = {
-                                            val selected = selectedXttsProfile
-                                            if (selected != null) KeepAlive.appScope.launch {
-                                                busy = true; xttsSynthesizing = true; progress = 0f; status = "Uruchamiam XTTS-v2…"
-                                                KeepAlive.begin(context, "Generuję głos XTTS…")
-                                                val synthStartedAt = System.nanoTime()
-                                                try {
-                                                    computeBackendStatus = "XTTS: inicjalizacja backendu ${xttsExecutionProvider.uppercase(Locale.ROOT)}…"
-                                                    withContext(Dispatchers.IO) { xttsRuntime.open() }
-                                                    computeBackendStatus = xttsRuntime.executionProviderStatus
-                                                    val referenceWav = withContext(Dispatchers.IO) {
-                                                        profileStore.combinedReference(selected.groupId)
-                                                    }
-                                                    val wav = withContext(Dispatchers.IO) {
-                                                        xttsRuntime.synthesize(text, xttsLanguage, referenceWav, xttsSpeed, sampling = XttsSamplingSettings(xttsTemperature, xttsTopK, xttsTopP, xttsRepetitionPenalty)) { value ->
-                                                            if (ProgressLimiter.allow("xtts", 90L) || value <= 0f || value >= 1f) {
-                                                                scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
-                                                            }
+                                }
+                                if (!xttsInstalled) {
+                                    Text(tr("Najpierw pobierz XTTS-v2 w zakładce Modele.", "Download XTTS-v2 first in the Models tab."), color = MaterialTheme.colorScheme.error)
+                                }
+                                if (profiles.isEmpty()) {
+                                    Text(tr("Najpierw nagraj lub zaimportuj próbkę i zapisz głos.", "Record or import a sample and save a voice first."), color = KinoColors.Muted)
+                                }
+                                GradientButton(
+                                    text = if (xttsSynthesizing) tr("Generowanie…", "Synthesizing…") else tr("Generuj mowę", "Generate speech"),
+                                    enabled = !busy && !recording && xttsInstalled && selectedXttsProfile != null && text.isNotBlank(),
+                                    onClick = {
+                                        val selected = selectedXttsProfile
+                                        if (selected != null) KeepAlive.appScope.launch {
+                                            busy = true; xttsSynthesizing = true; progress = 0f; status = "Uruchamiam XTTS-v2…"
+                                            KeepAlive.begin(context, "Generuję głos XTTS…")
+                                            val synthStartedAt = System.nanoTime()
+                                            try {
+                                                computeBackendStatus = "XTTS: inicjalizacja backendu ${xttsExecutionProvider.uppercase(Locale.ROOT)}…"
+                                                withContext(Dispatchers.IO) { xttsRuntime.open() }
+                                                computeBackendStatus = xttsRuntime.executionProviderStatus
+                                                val referenceWav = withContext(Dispatchers.IO) {
+                                                    profileStore.combinedReference(selected.groupId)
+                                                }
+                                                val wav = withContext(Dispatchers.IO) {
+                                                    xttsRuntime.synthesize(text, xttsLanguage, referenceWav, xttsSpeed, sampling = XttsSamplingSettings(xttsTemperature, xttsTopK, xttsTopP, xttsRepetitionPenalty)) { value ->
+                                                        if (ProgressLimiter.allow("xtts", 90L) || value <= 0f || value >= 1f) {
+                                                            scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
                                                         }
                                                     }
-                                                    output = wav
-                                                    val audioSeconds = ((wav.length() - 44L).coerceAtLeast(0L)) / 2.0 / 24000.0
-                                                    val elapsedSeconds = (System.nanoTime() - synthStartedAt) / 1e9
-                                                    status = "XTTS wygenerował WAV: ${wav.name} (${formatNumber(audioSeconds.toFloat())} s mowy w ${formatNumber(elapsedSeconds.toFloat())} s, wątki: $xttsThreads)\n${xttsRuntime.lastTimings}"
-                                                } catch (e: Exception) {
-                                                    status = "Błąd XTTS: ${e.message ?: e::class.java.simpleName}"
-                                                } finally { xttsSynthesizing = false; busy = false; KeepAlive.end(context) }
-                                            }
-                                        },
-                                        enabled = !busy && xttsInstalled && selectedXttsProfile != null && text.isNotBlank(),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) { Text(if (busy) tr("Generuję głos…", "Synthesizing…") else tr("Generuj mowę XTTS", "Synthesize with XTTS")) }
-                                    if (xttsSynthesizing) {
-                                        OutlinedButton(
-                                            onClick = { xttsRuntime.cancel(); status = "Wysłano żądanie anulowania XTTS…" },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) { Text(tr("Anuluj generowanie", "Cancel synthesis")) }
+                                                }
+                                                output = wav
+                                                val audioSeconds = ((wav.length() - 44L).coerceAtLeast(0L)) / 2.0 / 24000.0
+                                                val elapsedSeconds = (System.nanoTime() - synthStartedAt) / 1e9
+                                                status = "XTTS wygenerował WAV: ${wav.name} (${formatNumber(audioSeconds.toFloat())} s mowy w ${formatNumber(elapsedSeconds.toFloat())} s, wątki: $xttsThreads)\n${xttsRuntime.lastTimings}"
+                                            } catch (e: Exception) {
+                                                status = "Błąd XTTS: ${e.message ?: e::class.java.simpleName}"
+                                            } finally { xttsSynthesizing = false; busy = false; KeepAlive.end(context) }
+                                        }
                                     }
-                                } else {
-                                    OutlinedTextField(
-                                        value = text,
-                                        onValueChange = { text = it },
-                                        label = { Text(tr("Tekst do przeczytania", "Text to read")) },
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
-                                        minLines = 4
+                                )
+                                if (xttsSynthesizing) {
+                                    LinearProgressIndicator(
+                                        progress = { progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                                        trackColor = KinoColors.Panel
                                     )
-                                    Text(tr("Głos: ${sid + 1} / 10", "Voice: ${sid + 1} / 10"))
-                                    Slider(value = sid.toFloat(), onValueChange = { sid = it.toInt(); xttsPreferences.edit().putInt("supertonic_sid", sid).apply() }, valueRange = 0f..9f, steps = 8)
-                                    Text(tr("Język", "Language"))
+                                    Text(tr("lokalnie na telefonie · ", "on this phone · ") + computeBackendStatus,
+                                        color = KinoColors.Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    OutlinedButton(
+                                        onClick = { xttsRuntime.cancel(); status = "Wysłano żądanie anulowania XTTS…" },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(tr("Anuluj generowanie", "Cancel synthesis")) }
+                                }
+                            }
+                        } else {
+                            // ---- Supertonic 3: fast built-in voices ----
+                            KinoCard {
+                                SectionLabel(tr("TEKST NA MOWĘ · SUPERTONIC 3", "TEXT TO SPEECH · SUPERTONIC 3"), KinoColors.Violet)
+                                OutlinedTextField(
+                                    value = text,
+                                    onValueChange = { text = it },
+                                    label = { Text(tr("Tekst do przeczytania", "Text to read")) },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
+                                    minLines = 4,
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    VoiceAvatar("${sid + 1}", 30)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(tr("Głos ${sid + 1} / 10", "Voice ${sid + 1} / 10"), fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = sid.toFloat(), onValueChange = { sid = it.toInt(); xttsPreferences.edit().putInt("supertonic_sid", sid).apply() }, valueRange = 0f..9f, steps = 8)
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                     var languageExpanded by remember { mutableStateOf(false) }
-                                    ExposedDropdownMenuBox(expanded = languageExpanded, onExpandedChange = { languageExpanded = it }) {
+                                    ExposedDropdownMenuBox(expanded = languageExpanded, onExpandedChange = { languageExpanded = it },
+                                        modifier = Modifier.width(120.dp)) {
                                         OutlinedTextField(
                                             value = supertonicLanguage,
                                             onValueChange = {},
-                                            readOnly = true,
+                                            readOnly = true, singleLine = true,
                                             modifier = Modifier.menuAnchor().fillMaxWidth(),
-                                            label = { Text(tr("Kod języka", "Language code")) }
+                                            label = { Text(tr("Język", "Language")) }
                                         )
                                         ExposedDropdownMenu(expanded = languageExpanded, onDismissRequest = { languageExpanded = false }) {
                                             SupertonicEngine.SUPPORTED_LANGUAGES.sorted().forEach { lang ->
@@ -667,74 +854,68 @@ private fun KinoTtsApp() {
                                             }
                                         }
                                     }
-                                    Text(tr("Tempo: ${formatNumber(supertonicSpeed)}×", "Speed: ${formatNumber(supertonicSpeed)}×"))
-                                    Slider(value = supertonicSpeed, onValueChange = { supertonicSpeed = it; xttsPreferences.edit().putFloat("supertonic_speed", it).apply() }, valueRange = 0.6f..1.6f)
-                                    Text(tr("Kroki: $steps", "Steps: $steps"))
-                                    Slider(value = steps.toFloat(),
-                                        onValueChange = { steps = it.toInt(); xttsPreferences.edit().putInt("supertonic_steps", steps).apply() },
-                                        valueRange = 4f..128f, steps = 123)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(tr("Tempo ${formatNumber(supertonicSpeed)}×", "Speed ${formatNumber(supertonicSpeed)}×"), fontSize = 13.sp, color = KinoColors.Muted)
+                                        Slider(value = supertonicSpeed, onValueChange = { supertonicSpeed = it; xttsPreferences.edit().putFloat("supertonic_speed", it).apply() }, valueRange = 0.6f..1.6f)
+                                    }
                                 }
+                                Text(tr("Kroki (jakość): $steps", "Steps (quality): $steps"), fontSize = 13.sp, color = KinoColors.Muted)
+                                Slider(value = steps.toFloat(),
+                                    onValueChange = { steps = it.toInt(); xttsPreferences.edit().putInt("supertonic_steps", steps).apply() },
+                                    valueRange = 4f..128f, steps = 123)
+                                GradientButton(
+                                    text = if (busy) tr("Generowanie…", "Synthesizing…") else tr("Generuj mowę", "Generate speech"),
+                                    enabled = !busy && text.isNotBlank(),
+                                    onClick = {
+                                        KeepAlive.appScope.launch {
+                                            busy = true
+                                            KeepAlive.begin(context, "Generuję mowę Supertonic…")
+                                            progress = 0f
+                                            status = "Sprawdzam model Supertonic 3…"
+                                            try {
+                                                val modelDir = withContext(Dispatchers.IO) {
+                                                    models.ensureSupertonic { value -> if (ProgressLimiter.allow("supertonic-synth", 100L) || value <= 0f || value >= 1f) {
+                                                        scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
+                                                    } }
+                                                }
+                                                status = "Ładuję model i generuję mowę…"
+                                                withContext(Dispatchers.IO) { supertonic.load(modelDir, supertonicThreads) }
+                                                computeBackendStatus = supertonic.executionProviderStatus
+                                                val wav = withContext(Dispatchers.IO) {
+                                                    supertonic.generate(text, sid, supertonicSpeed, steps, supertonicLanguage)
+                                                }
+                                                output = wav
+                                                status = "Gotowe: ${wav.name}"
+                                            } catch (e: LinkageError) {
+                                                status = "Błąd biblioteki natywnej Supertonic: ${e.message ?: e.javaClass.simpleName}"
+                                            } catch (e: OutOfMemoryError) {
+                                                status = "Za mało pamięci dla syntezy Supertonic. Skróć tekst i zamknij aplikacje działające w tle."
+                                            } catch (e: Exception) {
+                                                status = "Błąd syntezy: ${e.message ?: e::class.java.simpleName}"
+                                            } finally {
+                                                busy = false
+                                                KeepAlive.end(context)
+                                            }
+                                        }
+                                    }
+                                )
                             }
                         }
 
-                        if (engine == "Supertonic 3") {
-                            Button(
-                                onClick = {
-                                    KeepAlive.appScope.launch {
-                                        busy = true
-                                        KeepAlive.begin(context, "Generuję mowę Supertonic…")
-                                        progress = 0f
-                                        status = "Sprawdzam model Supertonic 3…"
-                                        try {
-                                            val modelDir = withContext(Dispatchers.IO) {
-                                                models.ensureSupertonic { value -> if (ProgressLimiter.allow("supertonic-synth", 100L) || value <= 0f || value >= 1f) {
-                                                    scope.launch(Dispatchers.Main.immediate) { progress = value.coerceIn(0f, 1f) }
-                                                } }
-                                            }
-                                            status = "Ładuję model i generuję mowę…"
-                                            withContext(Dispatchers.IO) { supertonic.load(modelDir, supertonicThreads) }
-                                            computeBackendStatus = supertonic.executionProviderStatus
-                                            val wav = withContext(Dispatchers.IO) {
-                                                supertonic.generate(text, sid, supertonicSpeed, steps, supertonicLanguage)
-                                            }
-                                            output = wav
-                                            status = "Gotowe: ${wav.name}"
-                                        } catch (e: LinkageError) {
-                                            status = "Błąd biblioteki natywnej Supertonic: ${e.message ?: e.javaClass.simpleName}"
-                                        } catch (e: OutOfMemoryError) {
-                                            status = "Za mało pamięci dla syntezy Supertonic. Skróć tekst i zamknij aplikacje działające w tle."
-                                        } catch (e: Exception) {
-                                            status = "Błąd syntezy: ${e.message ?: e::class.java.simpleName}"
-                                        } finally {
-                                            busy = false
-                                            KeepAlive.end(context)
-                                        }
-                                    }
-                                },
-                                enabled = !busy && text.isNotBlank(),
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text(if (busy) tr("Pracuję…", "Working…") else tr("Generuj mowę", "Synthesize speech")) }
-                        }
+                        if (busy && !xttsSynthesizing) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
 
-                        if (busy) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                        // ---- Result: real waveform of the generated WAV ----
                         output?.let { file ->
-                            Card {
-                                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(tr("Wynik audio", "Audio output"), style = MaterialTheme.typography.titleMedium)
-                                    Text(file.name, style = MaterialTheme.typography.bodySmall)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(onClick = {
-                                            player?.release()
-                                            player = MediaPlayer().apply {
-                                                setDataSource(file.absolutePath)
-                                                prepare()
-                                                start()
-                                            }
-                                        }) { Text(tr("Odtwórz", "Play")) }
-                                        OutlinedButton(onClick = { exportAudio.launch(file.name) }) {
-                                            Text(tr("Zapisz WAV", "Save WAV"))
-                                        }
-                                    }
+                            PlayerCard(
+                                title = tr("WYNIK", "RESULT"),
+                                fileName = file.name,
+                                levels = outputLevels,
+                                playing = isPlaying,
+                                played = playFraction,
+                                onToggle = { togglePlayback(file) }
+                            ) {
+                                OutlinedButton(onClick = { exportAudio.launch(file.name) }, modifier = Modifier.fillMaxWidth()) {
+                                    Text(tr("Zapisz WAV", "Save WAV"))
                                 }
                             }
                         }
