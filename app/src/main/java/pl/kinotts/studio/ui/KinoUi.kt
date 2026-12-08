@@ -27,11 +27,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
@@ -319,3 +321,68 @@ fun PlayerCard(
 }
 
 fun formatClock(seconds: Int): String = "%02d:%02d".format(seconds / 60, seconds % 60)
+
+/** 01 · 02 · 03 step bar shown above the Studio pager. */
+@Composable
+fun StepTabs(current: Int, labels: List<String>, done: List<Boolean>, enabled: Boolean, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        labels.forEachIndexed { i, label ->
+            val active = i == current
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = enabled) { onSelect(i) }
+                    .padding(vertical = 6.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "%02d".format(i + 1),
+                        color = if (active || done.getOrElse(i) { false }) KinoColors.Teal else KinoColors.Muted,
+                        fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        label, color = if (active) KinoColors.Text else KinoColors.Muted,
+                        fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(
+                        when {
+                            active -> KinoColors.Teal
+                            done.getOrElse(i) { false } -> KinoColors.Teal.copy(alpha = 0.4f)
+                            else -> KinoColors.Outline
+                        }
+                    )
+                )
+            }
+        }
+    }
+}
+
+/** Selected voice: avatar, name and details; tapping opens the voice list. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun VoiceRow(name: String, detail: String, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(20.dp),
+        color = KinoColors.SurfaceHigh,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            VoiceAvatar(name, 40)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(name, color = KinoColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(detail, color = KinoColors.Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Default.ExpandMore, contentDescription = null, tint = KinoColors.Muted)
+        }
+    }
+}
